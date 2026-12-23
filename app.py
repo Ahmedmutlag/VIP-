@@ -533,6 +533,14 @@ _codes_lock = threading.Lock()
 
 STRIPE_PAYMENT_LINK = os.environ.get("STRIPE_PAYMENT_LINK", "#pricing")
 SITE_URL = os.environ.get("SITE_URL", "https://www.vip-dl.com").rstrip("/")
+
+# ===== ZainCash =====
+ZAINCASH_MSISDN      = os.environ.get("ZAINCASH_MSISDN", "")
+ZAINCASH_SECRET      = os.environ.get("ZAINCASH_SECRET", "")
+ZAINCASH_MERCHANT_ID = os.environ.get("ZAINCASH_MERCHANT_ID", "")
+ZAINCASH_API_URL     = os.environ.get("ZAINCASH_API_URL", "https://pg-api.zaincash.iq")
+ZAINCASH_PRICE_IQD   = int(os.environ.get("ZAINCASH_PRICE_IQD", "5000"))
+ZAINCASH_DAYS        = int(os.environ.get("ZAINCASH_DAYS", "30"))
 ADMIN_USER = os.environ.get("ADMIN_USER", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "")
@@ -744,6 +752,39 @@ def save_codes(data):
         CODES_FILE.write_text(value)
     except Exception:
         pass
+
+def _zc_order_key(order_id):
+    return f"zc_order:{order_id}"
+
+def _save_zc_order(order_id, data):
+    _redis("SET", _zc_order_key(order_id), json.dumps(data, ensure_ascii=False))
+    _redis("EXPIRE", _zc_order_key(order_id), 86400)  # 24h expiry
+
+def _load_zc_order(order_id):
+    raw = _redis("GET", _zc_order_key(order_id))
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    return None
+
+def _create_activated_code(phone, days=30):
+    raw = secrets.token_hex(4).upper()
+    code = f"VIP-{raw[:4]}-{raw[4:]}"
+    codes = load_codes()
+    expires_at = (now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
+    codes[code] = {
+        "used": True,
+        "email": phone,
+        "days": days,
+        "created_at": now().strftime("%Y-%m-%d %H:%M"),
+        "used_at": now().strftime("%Y-%m-%d %H:%M"),
+        "expires_at": expires_at,
+        "source": "zaincash",
+    }
+    save_codes(codes)
+    return code, expires_at
 
 config = load_config()
 # config.json stores passwords changed at runtime (e.g. via the admin panel).
@@ -2166,6 +2207,107 @@ def redeem_code():
         "message": f"تم تفعيل الاشتراك المميز ✅ صالح لـ {days} يوم",
         "expires_at": expires_at,
     })
+
+
+@app.route("/api/zaincash/init", methods=["POST"])
+@limiter.limit("10 per minute")
+def zaincash_init():
+    if not ZAINCASH_MSISDN or not ZAINCASH_SECRET or not ZAINCASH_MERCHANT_ID:
+        return jsonify({"error": "ZainCash غير مفعّل"}), 503
+
+    data = request.get_json() or {}
+    phone = (data.get("phone") or "").strip()
+    if not phone:
+        return jsonify({"error": "رقم الهاتف مطلوب"}), 400
+
+    order_id = uuid.uuid4().hex[:16]
+    redirect_url = f"{SITE_URL}/api/zaincash/callback"
+
+    try:
+        import jwt as _jwt
+        payload = {
+            "amount": ZAINCASH_PRICE_IQD,
+            "serviceType": "نزلها بلس - اشتراك شهري",
+            "msisdn": ZAINCASH_MSISDN,
+            "orderId": order_id,
+            "redirectUrl": redirect_url,
+            "terminateUrl": redirect_url,
+            "timeToLive": 3600,
+        }
+        token = _jwt.encode(payload, ZAINCASH_SECRET, algorithm="HS256")
+        import requests as _req
+        resp = _req.post(
+            f"{ZAINCASH_API_URL}/transaction/init",
+            json={"token": token, "merchantId": ZAINCASH_MERCHANT_ID, "lang": "ar"},
+            timeout=20,
+        )
+        result = resp.json()
+    except Exception as e:
+        app.logger.error("ZainCash init error: %s", e)
+        return jsonify({"error": "فشل الاتصال بـ ZainCash"}), 502
+
+    txn_id = result.get("id")
+    if not txn_id:
+        app.logger.error("ZainCash init no id: %s", result)
+        return jsonify({"error": "لم يستجب ZainCash"}), 502
+
+    _save_zc_order(order_id, {
+        "order_id": order_id,
+        "phone": phone,
+        "transaction_id": txn_id,
+        "status": "pending",
+        "created_at": now().strftime("%Y-%m-%d %H:%M"),
+    })
+
+    payment_url = f"{ZAINCASH_API_URL}/transaction/pay?id={txn_id}"
+    return jsonify({"payment_url": payment_url, "order_id": order_id})
+
+
+@app.route("/api/zaincash/callback", methods=["GET", "POST"])
+def zaincash_callback():
+    token = request.args.get("token") or (request.get_json() or {}).get("token", "")
+    if not token:
+        return render_template("payment_cancel.html")
+
+    try:
+        import jwt as _jwt
+        payload = _jwt.decode(token, ZAINCASH_SECRET, algorithms=["HS256"])
+    except Exception as e:
+        app.logger.error("ZainCash callback JWT error: %s", e)
+        return render_template("payment_cancel.html")
+
+    status = payload.get("status")
+    order_id = payload.get("orderId")
+
+    if status == "paid" and order_id:
+        order = _load_zc_order(order_id)
+        if order and order.get("status") != "paid":
+            code, expires_at = _create_activated_code(order.get("phone", ""), ZAINCASH_DAYS)
+            order["status"] = "paid"
+            order["code"] = code
+            order["expires_at"] = expires_at
+            _save_zc_order(order_id, order)
+            return render_template("payment_success.html", code=code, expires_at=expires_at)
+        elif order and order.get("status") == "paid":
+            return render_template("payment_success.html",
+                                   code=order.get("code"), expires_at=order.get("expires_at"))
+
+    return render_template("payment_cancel.html")
+
+
+@app.route("/api/zaincash/status", methods=["POST"])
+@limiter.limit("30 per minute")
+def zaincash_status():
+    data = request.get_json() or {}
+    order_id = (data.get("order_id") or "").strip()
+    if not order_id:
+        return jsonify({"status": "not_found"}), 400
+    order = _load_zc_order(order_id)
+    if not order:
+        return jsonify({"status": "not_found"}), 404
+    if order.get("status") == "paid":
+        return jsonify({"status": "paid", "code": order.get("code"), "expires_at": order.get("expires_at")})
+    return jsonify({"status": order.get("status", "pending")})
 
 
 @app.route("/api/check-premium", methods=["POST"])

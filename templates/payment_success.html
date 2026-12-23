@@ -12,12 +12,18 @@
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root { --bg: #0a0a0f; --card: #16161f; --border: #2a2a3a; --text: #f0f0f8; --muted: #8888aa; }
     body { font-family: 'Cairo', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; }
-    .box { background: var(--card); border: 1px solid #2a6a3a; border-radius: 20px; padding: 2.5rem 2rem; text-align: center; max-width: 400px; width: 100%; }
+    .box { background: var(--card); border: 1px solid #2a6a3a; border-radius: 20px; padding: 2.5rem 2rem; text-align: center; max-width: 420px; width: 100%; }
     .icon { font-size: 4rem; margin-bottom: 1rem; }
     h1 { font-size: 1.5rem; font-weight: 900; color: #4ade80; margin-bottom: .6rem; }
     p { color: var(--muted); font-size: .9rem; line-height: 1.7; margin-bottom: 1.2rem; }
-    .steps { background: rgba(74,222,128,.08); border: 1px solid rgba(74,222,128,.2); border-radius: 12px; padding: 1rem 1.2rem; text-align: right; margin-bottom: 1.5rem; }
-    .steps p { margin: 0; color: var(--text); font-size: .88rem; }
+    .code-box { background: rgba(74,222,128,.08); border: 2px solid rgba(74,222,128,.4); border-radius: 14px; padding: 1.2rem; margin-bottom: 1.5rem; }
+    .code-label { color: var(--muted); font-size: .8rem; margin-bottom: .4rem; }
+    .code { font-size: 1.6rem; font-weight: 900; color: #4ade80; letter-spacing: 2px; }
+    .expiry { color: var(--muted); font-size: .78rem; margin-top: .4rem; }
+    .copy-btn { background: none; border: 1px solid #4ade80; color: #4ade80; border-radius: 8px; padding: .3rem .9rem; font-family: inherit; font-size: .82rem; cursor: pointer; margin-top: .6rem; }
+    .steps { background: rgba(255,255,255,.04); border: 1px solid var(--border); border-radius: 12px; padding: 1rem 1.2rem; text-align: right; margin-bottom: 1.5rem; }
+    .steps p { margin: 0 0 .4rem; color: var(--text); font-size: .88rem; }
+    .steps p:last-child { margin-bottom: 0; }
     .steps span { color: #4ade80; font-weight: 700; }
     .btn { display: inline-block; background: linear-gradient(135deg,#16a34a,#4ade80); color: #000; text-decoration: none; border-radius: 12px; padding: .75rem 2rem; font-weight: 900; font-size: 1rem; }
   </style>
@@ -26,11 +32,20 @@
   <div class="box">
     <div class="icon">✅</div>
     <h1>تم الدفع بنجاح!</h1>
-    <p>شكراً لك. اشتراكك مفعّل الآن. ارجع للتطبيق واضغط "تحقق من الدفع" لتفعيل Premium.</p>
+    <p>شكراً لك. كودك الخاص لتفعيل اشتراك Premium:</p>
+    {% if code %}
+    <div class="code-box">
+      <div class="code-label">كود التفعيل</div>
+      <div class="code" id="code">{{ code }}</div>
+      {% if expires_at %}<div class="expiry">صالح حتى: {{ expires_at }}</div>{% endif %}
+      <button class="copy-btn" onclick="navigator.clipboard.writeText('{{ code }}');this.textContent='تم النسخ ✓'">نسخ الكود</button>
+    </div>
+    {% endif %}
     <div class="steps">
       <p><span>١.</span> افتح تطبيق نزلها بلس</p>
-      <p><span>٢.</span> اضغط على زر "تحقق من الدفع"</p>
-      <p><span>٣.</span> استمتع بتحميل غير محدود!</p>
+      <p><span>٢.</span> اضغط على "أدخل كود التفعيل"</p>
+      <p><span>٣.</span> الصق الكود أعلاه واضغط تفعيل</p>
+      <p><span>٤.</span> استمتع بتحميل غير محدود!</p>
     </div>
     <a href="/" class="btn">العودة للرئيسية</a>
   </div>
