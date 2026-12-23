@@ -175,6 +175,12 @@ public class MainActivity extends AppCompatActivity implements PurchasesUpdatedL
         if (billingClient != null && billingClient.isReady()) {
             checkExistingSubscription();
         }
+        // Resume ZainCash polling if user just returned from browser
+        String savedOrderId = getPrefs().getString("zc_order_id", "");
+        if (!savedOrderId.isEmpty() && !isPremiumActive()) {
+            pendingZcOrderId = savedOrderId;
+            startZainCashPolling(savedOrderId);
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -868,42 +874,182 @@ public class MainActivity extends AppCompatActivity implements PurchasesUpdatedL
     }
 
     private void launchBillingFlow() {
-        if (billingClient == null || !billingClient.isReady()) {
-            Toast.makeText(this, "جارٍ الاتصال بمتجر Google Play...", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        java.util.List<QueryProductDetailsParams.Product> products = Arrays.asList(
-                QueryProductDetailsParams.Product.newBuilder()
-                        .setProductId(SUBSCRIPTION_ID)
-                        .setProductType(BillingClient.ProductType.SUBS)
-                        .build()
-        );
-        QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
-                .setProductList(products)
-                .build();
-        billingClient.queryProductDetailsAsync(params, (result, queryResult) -> {
-            java.util.List<ProductDetails> productDetailsList = queryResult.getProductDetailsList();
-            if (result.getResponseCode() != BillingClient.BillingResponseCode.OK
-                    || productDetailsList == null || productDetailsList.isEmpty()) {
-                runOnUiThread(() ->
-                        Toast.makeText(this, "تعذر تحميل معلومات الاشتراك", Toast.LENGTH_SHORT).show());
-                return;
-            }
-            ProductDetails productDetails = productDetailsList.get(0);
-            java.util.List<ProductDetails.SubscriptionOfferDetails> offers =
-                    productDetails.getSubscriptionOfferDetails();
-            if (offers == null || offers.isEmpty()) return;
+        showPaymentDialog();
+    }
 
-            BillingFlowParams billingParams = BillingFlowParams.newBuilder()
-                    .setProductDetailsParamsList(Arrays.asList(
-                            BillingFlowParams.ProductDetailsParams.newBuilder()
-                                    .setProductDetails(productDetails)
-                                    .setOfferToken(offers.get(0).getOfferToken())
-                                    .build()
-                    ))
-                    .build();
-            runOnUiThread(() -> billingClient.launchBillingFlow(this, billingParams));
-        });
+    // ── ZainCash Payment ──────────────────────────────────────────────────────
+
+    private String pendingZcOrderId = null;
+    private android.os.Handler zcPollHandler = new android.os.Handler();
+    private int zcPollCount = 0;
+    private static final int ZC_MAX_POLLS = 24; // 2 min
+
+    private void showPaymentDialog() {
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("اشتراك Premium")
+            .setMessage("ادفع 5,000 دينار شهرياً عبر ZainCash وحمّل بلا حدود")
+            .setPositiveButton("ادفع عبر ZainCash", (d, w) -> showZainCashPhoneDialog())
+            .setNeutralButton("أدخل كود تفعيل", (d, w) -> showRedeemCodeDialog())
+            .setNegativeButton("إلغاء", null)
+            .show();
+    }
+
+    private void showZainCashPhoneDialog() {
+        android.widget.EditText phoneInput = new android.widget.EditText(this);
+        phoneInput.setHint("07XXXXXXXX");
+        phoneInput.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        int dp16 = (int)(16 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout container = new android.widget.FrameLayout(this);
+        container.setPadding(dp16, dp16, dp16, 0);
+        container.addView(phoneInput);
+
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("رقم هاتف ZainCash")
+            .setView(container)
+            .setPositiveButton("متابعة", (d, w) -> {
+                String phone = phoneInput.getText().toString().trim();
+                if (phone.length() < 10) {
+                    Toast.makeText(this, "أدخل رقم هاتف صحيح", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                initiateZainCash(phone);
+            })
+            .setNegativeButton("إلغاء", null)
+            .show();
+    }
+
+    private void initiateZainCash(String phone) {
+        new Thread(() -> {
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("phone", phone);
+                java.net.URL url = new java.net.URL(API_BASE + "/api/zaincash/init");
+                java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                conn.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                int code = conn.getResponseCode();
+                java.io.InputStream is = code == 200 ? conn.getInputStream() : conn.getErrorStream();
+                String resp = new String(is.readAllBytes(), "UTF-8");
+                conn.disconnect();
+                org.json.JSONObject json = new org.json.JSONObject(resp);
+                if (json.has("payment_url")) {
+                    String paymentUrl = json.getString("payment_url");
+                    pendingZcOrderId = json.getString("order_id");
+                    getPrefs().edit().putString("zc_order_id", pendingZcOrderId).apply();
+                    zcPollCount = 0;
+                    runOnUiThread(() -> {
+                        android.content.Intent intent = new android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(paymentUrl));
+                        startActivity(intent);
+                    });
+                } else {
+                    String err = json.optString("error", "فشل الاتصال");
+                    runOnUiThread(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "خطأ في الاتصال بالخادم", Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
+    private void startZainCashPolling(String orderId) {
+        zcPollHandler.removeCallbacksAndMessages(null);
+        zcPollCount = 0;
+        pollZainCashStatus(orderId);
+    }
+
+    private void pollZainCashStatus(String orderId) {
+        if (zcPollCount >= ZC_MAX_POLLS) return;
+        zcPollCount++;
+        new Thread(() -> {
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("order_id", orderId);
+                java.net.URL url = new java.net.URL(API_BASE + "/api/zaincash/status");
+                java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                conn.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                String resp = new String(conn.getInputStream().readAllBytes(), "UTF-8");
+                conn.disconnect();
+                org.json.JSONObject json = new org.json.JSONObject(resp);
+                String status = json.optString("status");
+                if ("paid".equals(status)) {
+                    String expiresAt = json.optString("expires_at", "2099-12-31 23:59");
+                    getPrefs().edit()
+                        .putString("premium_expires", expiresAt)
+                        .remove("zc_order_id")
+                        .apply();
+                    pendingZcOrderId = null;
+                    runOnUiThread(() -> {
+                        refreshPremiumButton();
+                        Toast.makeText(this, "✅ تم تفعيل Premium بنجاح!", Toast.LENGTH_LONG).show();
+                    });
+                } else if ("pending".equals(status)) {
+                    zcPollHandler.postDelayed(() -> pollZainCashStatus(orderId), 5000);
+                }
+            } catch (Exception e) {
+                zcPollHandler.postDelayed(() -> pollZainCashStatus(orderId), 5000);
+            }
+        }).start();
+    }
+
+    private void showRedeemCodeDialog() {
+        android.widget.EditText codeInput = new android.widget.EditText(this);
+        codeInput.setHint("VIP-XXXX-XXXX");
+        codeInput.setAllCaps(true);
+        int dp16 = (int)(16 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout container = new android.widget.FrameLayout(this);
+        container.setPadding(dp16, dp16, dp16, 0);
+        container.addView(codeInput);
+
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("أدخل كود التفعيل")
+            .setView(container)
+            .setPositiveButton("تفعيل", (d, w) -> {
+                String code = codeInput.getText().toString().trim().toUpperCase();
+                if (code.isEmpty()) return;
+                redeemCode(code);
+            })
+            .setNegativeButton("إلغاء", null)
+            .show();
+    }
+
+    private void redeemCode(String code) {
+        new Thread(() -> {
+            try {
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("code", code);
+                java.net.URL url = new java.net.URL(API_BASE + "/api/redeem-code");
+                java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                conn.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                int httpCode = conn.getResponseCode();
+                java.io.InputStream is = httpCode == 200 ? conn.getInputStream() : conn.getErrorStream();
+                String resp = new String(is.readAllBytes(), "UTF-8");
+                conn.disconnect();
+                org.json.JSONObject json = new org.json.JSONObject(resp);
+                if (httpCode == 200 && json.has("expires_at")) {
+                    String expiresAt = json.getString("expires_at");
+                    getPrefs().edit().putString("premium_expires", expiresAt).apply();
+                    runOnUiThread(() -> {
+                        refreshPremiumButton();
+                        Toast.makeText(this, "✅ تم تفعيل الاشتراك!", Toast.LENGTH_LONG).show();
+                    });
+                } else {
+                    String err = json.optString("error", "كود غير صحيح");
+                    runOnUiThread(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "خطأ في الاتصال", Toast.LENGTH_SHORT).show());
+            }
+        }).start();
     }
 
     @Override
